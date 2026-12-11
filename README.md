@@ -4,6 +4,8 @@ This repository reproduces every figure and table of the paper
 
 > Nico Piatkowski. *A New Look at Restricted Boltzmann Machines.* AAAI-27.
 
+The camera-ready version of the paper is included as [`paper.pdf`](paper.pdf).
+
 It is pure
 Python (NumPy / SciPy / scikit-learn / Matplotlib) and needs no GPU; everything
 runs on a single CPU core in about 15 minutes, except the trained-RBM baselines of
