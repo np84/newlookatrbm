@@ -32,8 +32,8 @@ Two independent evaluators of ``Q`` are provided:
 
     * :func:`rbm_marginal_closedform` -- the closed-form free energy (NumPy
       only, scales to large ``n``);
-    * :func:`rbm_marginal_ugm` -- builds the RBM as an honest pairwise Markov
-      random field in **ugm** and reads ``Q`` off ugm's *exact* partition
+    * :func:`rbm_marginal_pxpy` -- builds the RBM as an honest pairwise Markov
+      random field in **pxpy** and reads ``Q`` off pxpy's *exact* partition
       function and log-potentials.  This is the ground-truth cross-check.
 
 The two agree to machine precision (see ``experiments.py``).
@@ -44,42 +44,20 @@ License: PolyForm Noncommercial 1.0.0.
 
 from __future__ import annotations
 
-import os
-import sys
 import itertools
 import numpy as np
 
 # --------------------------------------------------------------------------- #
-# Optional ``ugm`` import.  ``ugm`` is the small self-contained MRF engine that
-# ships alongside these experiments (see the ``ugm/`` package); if it is not on
-# the regular import path we add a couple of sensible default locations.  The
-# closed-form evaluator works without it; only rbm_marginal_ugm needs it.
+# Optional ``pxpy`` import.  ``pxpy`` (``pip install pxpy``) is the library for
+# discrete Markov random fields that realises the RBM as a pairwise MRF; its
+# native core is reached as ``pxpy.nat``.  The closed-form evaluator works
+# without it; only build_pxpy_model / rbm_marginal_pxpy need it.
 # --------------------------------------------------------------------------- #
-def _try_import_ugm():
-    try:
-        import ugm  # noqa: F401
-        return True
-    except Exception:
-        pass
-    candidates = []
-    env = os.environ.get("UGM_PATH")
-    if env:
-        candidates.append(env)
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates += [here, os.path.join(here, "..")]
-    for c in candidates:
-        c = os.path.abspath(c)
-        if os.path.isdir(c) and c not in sys.path:
-            sys.path.insert(0, c)
-            try:
-                import ugm  # noqa: F401
-                return True
-            except Exception:
-                sys.path.remove(c)
-    return False
-
-
-HAVE_UGM = _try_import_ugm()
+try:
+    import pxpy  # noqa: F401
+    HAVE_PXPY = True
+except ImportError:
+    HAVE_PXPY = False
 
 
 # --------------------------------------------------------------------------- #
@@ -204,19 +182,19 @@ def rbm_marginal_closedform(W, b, eta) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- #
-# ugm evaluator: build the RBM as a pairwise MRF and use exact inference
+# pxpy evaluator: build the RBM as a pairwise MRF and use exact inference
 # --------------------------------------------------------------------------- #
-def build_ugm_model(W, b, eta):
-    """Build the RBM as an overcomplete pairwise MRF in ``ugm``.
+def build_pxpy_model(W, b, eta):
+    """Build the RBM as an overcomplete pairwise MRF in ``pxpy``.
 
     Variables ``0..n-1`` are visible, ``n..n+m-1`` are hidden.  Each
     visible-hidden pair is an edge clique; each hidden (and, if non-zero, each
     visible) unit gets a singleton clique.  Clique-state indices run
     first-member-fastest.
     """
-    if not HAVE_UGM:
-        raise RuntimeError("ugm is not importable; set UGM_PATH.")
-    import ugm
+    if not HAVE_PXPY:
+        raise RuntimeError("pxpy is not importable; run `pip install pxpy`.")
+    nat = pxpy.nat
 
     n, m = W.shape
     cliques = []
@@ -240,24 +218,24 @@ def build_ugm_model(W, b, eta):
             blocks.append(np.array([0.0, eta[v]]))
 
     nstates = np.full(n + m, 2, dtype=np.uint64)
-    model = ugm.model(cliques, nstates, inference="exact")
-    w = ugm.weights(model)
+    model = nat.model(cliques, nstates, inference="exact")
+    w = nat.weights(model)
     w[:] = np.concatenate(blocks)
     return model, n, m
 
 
-def rbm_marginal_ugm(W, b, eta, max_total_vars: int = 21) -> np.ndarray:
-    """RBM visible marginal computed through ``ugm``'s *exact* inference engine.
+def rbm_marginal_pxpy(W, b, eta, max_total_vars: int = 21) -> np.ndarray:
+    """RBM visible marginal computed through ``pxpy``'s *exact* inference engine.
 
-    ``Q(x) = sum_y exp(score([x,y]) - lnZ)`` where ``score`` is ugm's
-    log-potential ``<w, phi>`` and ``lnZ`` is ugm's exact log-partition.
+    ``Q(x) = sum_y exp(score([x,y]) - lnZ)`` where ``score`` is pxpy's
+    log-potential ``<w, phi>`` and ``lnZ`` is pxpy's exact log-partition.
     Enumerates the joint state space, so it is restricted to small models
     (``n + m <= max_total_vars``); for larger ``n`` use the closed form, which
     we have shown to agree to machine precision.
     """
-    if not HAVE_UGM:
-        raise RuntimeError("ugm is not importable; set UGM_PATH.")
-    import ugm
+    if not HAVE_PXPY:
+        raise RuntimeError("pxpy is not importable; run `pip install pxpy`.")
+    nat = pxpy.nat
 
     n, m = W.shape
     total = n + m
@@ -266,11 +244,11 @@ def rbm_marginal_ugm(W, b, eta, max_total_vars: int = 21) -> np.ndarray:
             f"n+m={total} > max_total_vars={max_total_vars}; refusing to "
             f"enumerate 2^{total} joint states."
         )
-    model, _, _ = build_ugm_model(W, b, eta)
-    lnZ = ugm.infer(model, task="partition")
+    model, _, _ = build_pxpy_model(W, b, eta)
+    lnZ = float(nat.infer(model, task="partition"))
 
     joint = np.array(list(itertools.product([0, 1], repeat=total)), dtype=np.uint16)
-    scores = np.asarray(ugm.score(model, joint)).ravel()
+    scores = np.asarray(nat.score(model, joint)).ravel()
     pj = np.exp(scores - lnZ)
 
     Q = np.zeros(2 ** n)
@@ -316,6 +294,6 @@ if __name__ == "__main__":
         W, b, eta = build_construction(P, alpha=80.0, C=20.0)
         Q = rbm_marginal_closedform(W, b, eta)
         print(f"n={n}  TV={total_variation(P, Q):.2e}  KL={kl_divergence(P, Q):.2e}")
-        if HAVE_UGM and n + 2 ** n <= 21:
-            Qp, lnZ = rbm_marginal_ugm(W, b, eta)
-            print(f"      ugm vs closed-form max|dQ| = {np.abs(Q - Qp).max():.2e}")
+        if HAVE_PXPY and n + 2 ** n <= 21:
+            Qp, lnZ = rbm_marginal_pxpy(W, b, eta)
+            print(f"      pxpy vs closed-form max|dQ| = {np.abs(Q - Qp).max():.2e}")

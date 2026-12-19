@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import numpy as np
 
-import rbm_universal as ru   # closed-form marginal, ugm realisation, divergences
+import rbm_universal as ru   # closed-form marginal, pxpy realisation, divergences
 
 
 # --------------------------------------------------------------------------- #

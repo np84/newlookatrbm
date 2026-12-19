@@ -3,3 +3,4 @@ scipy
 scikit-learn
 matplotlib
 pillow
+pxpy>=1.8.2

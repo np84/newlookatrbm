@@ -11,11 +11,13 @@ Produces, in ``results/``:
   * ``two_scale.pdf``  -- why a single scale is not enough: boosting only alpha
                           plateaus at a non-zero floor; the boost C removes it
   * ``fit.pdf``        -- a structured n=3 target P vs. the RBM marginal Q
-  * ``ugm_check.tex`` -- table: ugm exact inference vs. closed form
+  * ``pxpy_check.tex`` -- table: pxpy exact inference vs. closed form
   * ``conv_table.tex`` -- table of KL/TV vs C
   * ``results.json``   -- all numbers, for the record
 
-Run:  PYTHONPATH=/path/to/ugm python3 experiments.py
+Requires ``pxpy`` (``pip install pxpy``) for the exact-inference checks.
+
+Run:  python3 experiments.py
 """
 
 from __future__ import annotations
@@ -193,8 +195,8 @@ def exp_fit():
     W, b, eta = ru.build_construction(P, alpha=24.0, C=12.0)
     Q = ru.rbm_marginal_closedform(W, b, eta)
     Qp = None
-    if ru.HAVE_UGM and n + 2 ** n <= 21:
-        Qp, _ = ru.rbm_marginal_ugm(W, b, eta)
+    if ru.HAVE_PXPY and n + 2 ** n <= 21:
+        Qp, _ = ru.rbm_marginal_pxpy(W, b, eta)
 
     labels = [format(k, f"0{n}b")[::-1] for k in range(2 ** n)]  # LSB-first label
     x = np.arange(2 ** n)
@@ -208,22 +210,22 @@ def exp_fit():
     fig.savefig(os.path.join(RESULTS, "fit.pdf"))
     plt.close(fig)
     return {"P": P.tolist(), "Q": Q.tolist(),
-            "Q_ugm": (Qp.tolist() if Qp is not None else None),
+            "Q_pxpy": (Qp.tolist() if Qp is not None else None),
             "TV": ru.total_variation(P, Q)}
 
 
 # --------------------------------------------------------------------------- #
-def exp_ugm_check():
-    """ugm exact inference vs. closed form, for n = 1..4."""
+def exp_pxpy_check():
+    """pxpy exact inference vs. closed form, for n = 1..4."""
     rng = np.random.default_rng(SEED + 2)
     rows = []
     for n in range(1, 5):
-        if not ru.HAVE_UGM or n + 2 ** n > 21:
+        if not ru.HAVE_PXPY or n + 2 ** n > 21:
             continue
         P = ru.smooth(ru.random_pmf(n, rng), eps=1e-2)
         W, b, eta = ru.build_construction(P, alpha=40.0, C=10.0)
         Qc = ru.rbm_marginal_closedform(W, b, eta)
-        Qp, lnZ = ru.rbm_marginal_ugm(W, b, eta)
+        Qp, lnZ = ru.rbm_marginal_pxpy(W, b, eta)
         # independent closed-form lnZ for comparison
         A = ru.all_states(n) @ W + b
         logF = np.logaddexp(0.0, A).sum(axis=1)
@@ -252,7 +254,7 @@ def exp_support_check():
     m = |S| < 2^n) is a genuine RBM and meets the finite-size bound.
 
     For a target supported on half the cube, build the RBM with k = |S| hidden
-    units, verify closed-form == ugm exact inference (so it *is* an RBM), and
+    units, verify closed-form == pxpy exact inference (so it *is* an RBM), and
     check KL(P||Q) against the corollary bound eps + e (2^n - k) e^{-C}.
     """
     rng = np.random.default_rng(SEED + 5)
@@ -261,7 +263,7 @@ def exp_support_check():
     for n in range(3, 6):
         m_full = 2 ** n
         k = m_full // 2                          # support half the cube
-        if n + k > 21:                           # keep ugm enumeration feasible
+        if n + k > 21:                           # keep pxpy enumeration feasible
             continue
         supp = np.sort(rng.choice(m_full, size=k, replace=False))
         weights = rng.random(k) + 0.1
@@ -272,7 +274,7 @@ def exp_support_check():
 
         W, b, eta = ru.build_construction_support(states, Pvals, alpha, C)
         Qc = ru.rbm_marginal_closedform(W, b, eta)
-        Qp, _ = ru.rbm_marginal_ugm(W, b, eta)
+        Qp, _ = ru.rbm_marginal_pxpy(W, b, eta)
 
         Pmin = float(Pvals.min())
         eps = np.exp(-C) / Pmin + np.exp(C - alpha)
@@ -297,20 +299,20 @@ def exp_support_check():
 
 # --------------------------------------------------------------------------- #
 def main():
-    print(f"ugm available: {ru.HAVE_UGM}")
+    print(f"pxpy available: {ru.HAVE_PXPY}")
     results = {}
     print("[1/5] convergence ..."); results["convergence"] = exp_convergence()
     print("[2/5] two-scale ...");    results["two_scale"]   = exp_two_scale()
     print("[3/5] fit ...");          results["fit"]         = exp_fit()
-    print("[4/5] ugm check ...");   results["ugm_check"]  = exp_ugm_check()
+    print("[4/5] pxpy check ...");   results["pxpy_check"]  = exp_pxpy_check()
     print("[5/5] support check ..."); results["support_check"] = exp_support_check()
 
     with open(os.path.join(RESULTS, "results.json"), "w") as f:
         json.dump(results, f, indent=2)
 
     # console summary
-    print("\n=== ugm vs closed form ===")
-    for r in results["ugm_check"]:
+    print("\n=== pxpy vs closed form ===")
+    for r in results["pxpy_check"]:
         print(f"  n={r['n']} m={r['m']}: max|dQ|={r['max_dQ']:.1e} "
               f"dlnZ={r['dlnZ']:.1e} KL={r['KL']:.1e}")
     print("\n=== support-only construction (Cor. 1) ===")

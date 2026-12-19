@@ -7,7 +7,7 @@ paper).  Produces, in ``results/``:
 
   * ``kde_biasvariance.pdf`` -- KL(P*||Q) vs. bandwidth (the bias-variance
     sweet spot) and vs. sample size N, with Laplace / Bernoulli baselines
-    (synthetic ground truth, exact KL; ugm realisation cross-checked)
+    (synthetic ground truth, exact KL; pxpy realisation cross-checked)
   * ``kde_table.tex``        -- KL vs N: Parzen RBM (CV) vs baselines
   * ``kde_digits.tex``       -- sklearn 8x8 digits: held-out
     pseudo-log-likelihood vs baselines
@@ -19,7 +19,10 @@ paper).  Produces, in ``results/``:
     trained RBMs (exact-gradient ML, CD-1, closed-form warm start + ML)
   * ``results_kde.json``     -- raw numbers
 
-Run:  PYTHONPATH=/path/to/ugm python3 experiments_kde.py
+Requires ``pxpy`` (``pip install pxpy``) for the MRF realisation checks and the
+free-sampling diagnostics.
+
+Run:  python3 experiments_kde.py
 """
 
 from __future__ import annotations
@@ -156,16 +159,16 @@ def exp_bias_variance():
                     f"{_cell(ber[i], bes[i], bi==2)} & {_sci(p_lap[i])}\\\\\n")
         f.write("\\bottomrule\n\\end{tabular}\n")
 
-    # (c) ugm realisation cross-check at small n
+    # (c) pxpy realisation cross-check at small n
     nc = 4
     Pc, Xc = mixture_pstar(nc, rng)
     dc = sample_data(Pc, nc, 50, rng)
     mc = rk.fit(dc, alpha=2.0, C=4.0)
     Qcf = mc.marginal_exact()
-    ugm_err = None
-    if ru.HAVE_UGM and nc + mc.n_hidden <= 21:
-        Qpx, _ = ru.rbm_marginal_ugm(mc.W, mc.b, mc.eta)
-        ugm_err = float(np.abs(Qcf - Qpx).max())
+    pxpy_err = None
+    if ru.HAVE_PXPY and nc + mc.n_hidden <= 21:
+        Qpx, _ = ru.rbm_marginal_pxpy(mc.W, mc.b, mc.eta)
+        pxpy_err = float(np.abs(Qcf - Qpx).max())
 
     return {"Ns": Ns, "reps": reps,
             "parzen": pr.tolist(), "laplace": lap.tolist(), "bernoulli": ber.tolist(),
@@ -174,7 +177,7 @@ def exp_bias_variance():
             "bernoulli_std": bes.tolist(),
             "wilcoxon_p_parzen_lt_laplace": p_lap,
             "wilcoxon_p_parzen_lt_bernoulli": p_ber,
-            "ugm_realisation_maxerr": ugm_err}
+            "pxpy_realisation_maxerr": pxpy_err}
 
 
 # --------------------------------------------------------------------------- #
@@ -527,54 +530,52 @@ def exp_mnist(N=12000):
 
 
 # --------------------------------------------------------------------------- #
-def _build_ugm_rbm(W, b, engine, budget, degree):
-    """Assemble the binary Parzen RBM (W:(n,k), b:(k,)) as a ugm MRF with the
-    given sampling engine (Gibbs / AIS / blocked AIS)."""
-    import ugm as nat
+def _build_pxpy_rbm(W, b, eta=None):
+    """Assemble the binary Parzen RBM (W:(n,k), b:(k,), optional visible biases
+    eta:(n,)) as a pairwise pxpy MRF: one edge clique per visible-hidden pair
+    and one singleton clique per bias."""
+    import pxpy
+    nat = pxpy.nat
     n, k = W.shape
-    cliques, blocks = [], []
-    for v in range(n):
-        for h in range(k):
-            cliques.append([v, n + h]); blk = np.zeros(4); blk[3] = W[v, h]
-            blocks.append(blk)
-    for h in range(k):
-        cliques.append([n + h]); blocks.append(np.array([0.0, b[h]]))
-    ns = np.full(n + k, 2, dtype=np.uint64)
-    mdl = nat.model(cliques, ns, inference=engine, budget=budget, degree=degree)
-    nat.weights(mdl)[:] = np.concatenate(blocks)
-    return mdl, n
-
-
-def _build_ugm_base(model, engine="gibbs", budget=2000):
-    """Build the Parzen RBM (uniform or Bernoulli base) as a ugm MRF: bump
-    edges + hidden biases, plus the base measure as visible singletons (eta)."""
-    import ugm as nat
-    n, k = model.W.shape
     cliques, blocks = [], []
     for v in range(n):                                   # bump edges
         for h in range(k):
-            cliques.append([v, n + h]); z = np.zeros(4); z[3] = model.W[v, h]
-            blocks.append(z)
+            cliques.append([v, n + h]); blk = np.zeros(4); blk[3] = W[v, h]
+            blocks.append(blk)
     for h in range(k):                                   # hidden biases
-        cliques.append([n + h]); blocks.append(np.array([0.0, model.b[h]]))
-    if model.base == "bernoulli":                        # visible biases (base)
+        cliques.append([n + h]); blocks.append(np.array([0.0, b[h]]))
+    if eta is not None:                                  # visible biases (base)
         for v in range(n):
-            cliques.append([v]); blocks.append(np.array([0.0, model.eta[v]]))
+            cliques.append([v]); blocks.append(np.array([0.0, eta[v]]))
     ns = np.full(n + k, 2, dtype=np.uint64)
-    mdl = nat.model(cliques, ns, inference=engine, budget=budget)
+    mdl = nat.model(cliques, ns, inference="gibbs")
     nat.weights(mdl)[:] = np.concatenate(blocks)
     return mdl, n
 
 
+def _free_samples(mdl, n, count, method, **options):
+    """``count`` free samples of the visible units from ``pxpy.sample``.
+
+    ``method="gibbs"``: every sample is an independent chain of
+    ``num_repetitions`` sweeps from a uniformly random state.
+    ``method="ais"`` / ``"ais_block"``: ``budget`` annealing chains over
+    ``engine_opt`` temperatures (single-site / clique-block kernel); the
+    samples are final chain states, drawn in proportion to their importance
+    weights."""
+    import pxpy
+    S = pxpy.sample(mdl, count, method=method, **options)
+    return np.asarray(S)[:, :n].astype(float)
+
+
 def exp_prior():
-    """Improving the prior (base measure): route FREE sampling through ugm for
+    """Improving the prior (base measure): route FREE sampling through pxpy for
     a uniform vs. a Bernoulli base (both pure RBMs), showing the data-informed
     base turns uniform-noise samples into data-like ones."""
-    if not ru.HAVE_UGM:
+    if not ru.HAVE_PXPY:
         return None
-    import ugm as nat
+    import pxpy
     from sklearn.datasets import load_digits
-    nat.seed(0); rng = np.random.default_rng(SEED)
+    pxpy.nat.seed(0); rng = np.random.default_rng(SEED)
     X = binarize(load_digits().images, thresh=0.3)
     tr = X[rng.permutation(len(X))[:1000]]
     side = 8
@@ -584,8 +585,9 @@ def exp_prior():
     rows, grids = [], {}
     for base in bases:
         m = rk.fit(tr, alpha=2.0, C=12.0, base=base)
-        mdl, n = _build_ugm_base(m, engine="gibbs", budget=3000)
-        S = np.asarray(nat.sample(mdl, 64))[:, :n].astype(float)
+        eta = m.eta if base == "bernoulli" else None
+        mdl, n = _build_pxpy_rbm(m.W, m.b, eta)
+        S = _free_samples(mdl, n, 64, "gibbs", num_repetitions=3000)
         rows.append((base, float(S.mean()), float(nn_hamming(S, tr).mean())))
         grids[base] = S
     fig, ax = plt.subplots(2, 8, figsize=(8 * 0.7, 2 * 0.85))
@@ -595,7 +597,7 @@ def exp_prior():
                             vmin=0, vmax=1); ax[r, j].axis("off")
     fig.text(0.10, 0.72, "uniform\nbase", ha="right", fontsize=9)
     fig.text(0.10, 0.27, "Bernoulli\nbase", ha="right", fontsize=9)
-    fig.suptitle("Free ugm-Gibbs samples vs.\\ the base measure (8$\\times$8 digits)",
+    fig.suptitle("Free pxpy-Gibbs samples vs.\\ the base measure (8$\\times$8 digits)",
                  fontsize=10)
     fig.tight_layout(rect=[0.11, 0, 1, 1])
     fig.savefig(os.path.join(RESULTS, "kde_prior.pdf")); plt.close(fig)
@@ -613,30 +615,38 @@ def exp_prior():
             "rows": [{"base": b, "bitrate": br, "nn": nn} for b, br, nn in rows]}
 
 
-def exp_ugm_samplers():
-    """Route FREE generation through ugm's samplers --- Gibbs, AIS and blocked
+def exp_pxpy_samplers():
+    """Route FREE generation through pxpy's samplers --- Gibbs, AIS and blocked
     AIS --- and show the mixing failure is sampler-independent: on the
     near-deterministic, background-dominated Parzen RBM every engine drifts
     toward uniform (bit-rate ~0.5) instead of the data (~0.40)."""
-    if not ru.HAVE_UGM:
+    if not ru.HAVE_PXPY:
         return None
-    import ugm as nat
+    import pxpy
     from sklearn.datasets import load_digits
-    nat.seed(0); rng = np.random.default_rng(SEED)
+    pxpy.nat.seed(0); rng = np.random.default_rng(SEED)
     X = binarize(load_digits().images, thresh=0.3)
     tr = X[rng.permutation(len(X))[:300]]          # 300 prototypes (tractable MRF)
     model = rk.fit(tr, alpha=0.5, C=8.0)
-    # (engine, budget, degree); degree = #temperatures for the AIS engines
-    configs = [("gibbs", 2000, 0), ("ais", 200, 50), ("ais_block", 200, 50)]
-    rows = []
-    for engine, budget, degree in configs:
-        mdl, n = _build_ugm_rbm(model.W, model.b, engine, budget, degree)
-        vis = np.asarray(nat.sample(mdl, 64))[:, :n].astype(float)
+    mdl, n = _build_pxpy_rbm(model.W, model.b)
+    # Gibbs: 2000 sweeps per sample.  AIS: budget = chains, engine_opt =
+    # temperatures.  The importance weights are heavy-tailed on this model, so
+    # single-site AIS needs many chains and a long ladder before the resampled
+    # states stop repeating; the clique-block kernel is far more expensive per
+    # sweep and keeps a short run.
+    configs = [("gibbs", dict(num_repetitions=2000)),
+               ("ais", dict(budget=1000, engine_opt=5000)),
+               ("ais_block", dict(budget=200, engine_opt=50))]
+    rows, distinct = [], {}
+    for engine, options in configs:
+        vis = _free_samples(mdl, n, 64, engine, **options)
         rows.append((engine, float(vis.mean()), float(nn_hamming(vis, tr).mean())))
+        # AIS samples are importance-resampled chain states: rows can repeat
+        distinct[engine] = int(len(np.unique(vis, axis=0)))
     names = {"gibbs": "Gibbs", "ais": "AIS", "ais_block": "blocked AIS"}
     with open(os.path.join(RESULTS, "kde_samplers.tex"), "w") as f:
         f.write("\\begin{tabular}{lcc}\n\\toprule\n")
-        f.write("ugm free sampler & visible bit-rate & mean NN-Hamming\\\\\n\\midrule\n")
+        f.write("pxpy free sampler & visible bit-rate & mean NN-Hamming\\\\\n\\midrule\n")
         for e, br, nn in rows:
             f.write(f"{names[e]} & {br:.3f} & {nn:.1f}\\\\\n")
         f.write("\\midrule\n")
@@ -644,16 +654,18 @@ def exp_ugm_samplers():
                 f"uniform $=0.5$ ($n={model.n}$ visible, {model.n_hidden} hidden)}}\\\\\n")
         f.write("\\bottomrule\n\\end{tabular}\n")
     return {"data_bitrate": float(tr.mean()),
-            "rows": [{"engine": e, "bitrate": br, "nn": nn} for e, br, nn in rows]}
+            "rows": [{"engine": e, "bitrate": br, "nn": nn,
+                      "distinct_samples": distinct[e]} for e, br, nn in rows]}
 
 
 def exp_kary_verify():
     """Verify the arbitrary-cardinality construction: build a K-ary-visible /
     binary-hidden RBM as an MRF and check its exact visible marginal equals the
     closed-form K-ary matched-filter KDE (machine precision)."""
-    if not ru.HAVE_UGM:
+    if not ru.HAVE_PXPY:
         return None
-    import ugm as nat
+    import pxpy
+    nat = pxpy.nat
     rng = np.random.default_rng(SEED)
     n, K, alpha, C = 2, 3, 4.0, 6.0
     # a small multinoulli dataset on {0,1,2}^2
@@ -662,7 +674,7 @@ def exp_kary_verify():
     m = len(proto)
     Qcf, states = rk.kary_marginal_closedform(proto, counts, alpha, C, K, n)
 
-    # build the K-ary/binary RBM in ugm
+    # build the K-ary/binary RBM in pxpy
     logp = np.log(counts / counts.sum())
     cliques, blocks = [], []
     for v in range(n):
@@ -677,7 +689,7 @@ def exp_kary_verify():
     nstates = np.array([K] * n + [2] * m, dtype=np.uint64)
     model = nat.model(cliques, nstates, inference="exact")
     nat.weights(model)[:] = np.concatenate(blocks)
-    lnZ = nat.infer(model, task="partition")
+    lnZ = float(nat.infer(model, task="partition"))
 
     joint = np.array(list(itertools.product(*([range(K)] * n + [range(2)] * m))),
                      dtype=np.uint16)
@@ -880,12 +892,12 @@ def exp_coil(K=8, side=32, alphas=(0.05, 0.1, 0.2, 0.4)):
 
 # --------------------------------------------------------------------------- #
 def main():
-    print(f"ugm available: {ru.HAVE_UGM}")
+    print(f"pxpy available: {ru.HAVE_PXPY}")
     res = {}
     print("[1/11] synthetic bias-variance ...")
     res["bias_variance"] = exp_bias_variance()
-    print("    ugm realisation max error:",
-          res["bias_variance"]["ugm_realisation_maxerr"])
+    print("    pxpy realisation max error:",
+          res["bias_variance"]["pxpy_realisation_maxerr"])
     print("[2/11] sklearn digits (generative) ...")
     res["digits"] = exp_digits()
     print("    digits:", {k: (round(v, 4) if isinstance(v, float) else v)
@@ -894,15 +906,15 @@ def main():
     res["mnist"] = exp_mnist()
     if res["mnist"]:
         print("    mnist:", res["mnist"])
-    print("[4/11] K-ary construction verification (ugm) ...")
+    print("[4/11] K-ary construction verification (pxpy) ...")
     res["kary_verify"] = exp_kary_verify()
     print("    kary_verify:", res["kary_verify"])
     print("[5/11] faces with K-ary visible units (inpainting) ...")
     res["faces"] = exp_faces()
     print("    faces:", res["faces"])
-    print("[6/11] ugm free samplers (Gibbs/AIS/blocked AIS) ...")
-    res["ugm_samplers"] = exp_ugm_samplers()
-    print("    ugm_samplers:", res["ugm_samplers"])
+    print("[6/11] pxpy free samplers (Gibbs/AIS/blocked AIS) ...")
+    res["pxpy_samplers"] = exp_pxpy_samplers()
+    print("    pxpy_samplers:", res["pxpy_samplers"])
     print("[7/11] CIFAR-10 K-ary inpainting (diverse: hard case) ...")
     res["cifar"] = exp_cifar()
     print("    cifar:", res["cifar"])
