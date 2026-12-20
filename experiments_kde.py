@@ -19,8 +19,8 @@ paper).  Produces, in ``results/``:
     trained RBMs (exact-gradient ML, CD-1, closed-form warm start + ML)
   * ``results_kde.json``     -- raw numbers
 
-Requires ``pxpy`` (``pip install pxpy``) for the MRF realisation checks and the
-free-sampling diagnostics.
+Requires ``pxpy`` (``pip install pxpy``): the estimator, the MRF realisation
+checks, the CD-k baseline and the free-sampling diagnostics.
 
 Run:  python3 experiments_kde.py
 """
@@ -31,6 +31,7 @@ import os
 import json
 import itertools
 import numpy as np
+import pxpy
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -166,9 +167,8 @@ def exp_bias_variance():
     mc = rk.fit(dc, alpha=2.0, C=4.0)
     Qcf = mc.marginal_exact()
     pxpy_err = None
-    if ru.HAVE_PXPY and nc + mc.n_hidden <= 21:
-        Qpx, _ = ru.rbm_marginal_pxpy(mc.W, mc.b, mc.eta)
-        pxpy_err = float(np.abs(Qcf - Qpx).max())
+    if nc + mc.n_hidden <= 21:
+        pxpy_err = float(np.abs(Qcf - mc.marginal_pxpy()[0]).max())
 
     return {"Ns": Ns, "reps": reps,
             "parzen": pr.tolist(), "laplace": lap.tolist(), "bernoulli": ber.tolist(),
@@ -256,35 +256,35 @@ def exp_trained_baselines(parzen_kl=None):
             KL["kde"][i, r] = ru.kl_divergence(Pstar, Qk)
             pick["kde"].append(s[1:])
 
-            s = max((ll(rk.rbm_marginal(*rk.train_rbm_ml(tr, mm, l2, maxiter=it,
+            s = max((ll(ru.rbm_marginal_closedform(*rk.train_rbm_ml(tr, mm, l2, maxiter=it,
                                                           rng=np.random.default_rng(r)))), mm, l2, it)
                     for mm in ML_M for l2 in ML_L2 for it in ML_IT)
             t0 = time.perf_counter()
             th = rk.train_rbm_ml(d, s[1], s[2], maxiter=s[3], rng=np.random.default_rng(r))
             T["ml"][i, r] = time.perf_counter() - t0
-            KL["ml"][i, r] = ru.kl_divergence(Pstar, rk.rbm_marginal(*th))
+            KL["ml"][i, r] = ru.kl_divergence(Pstar, ru.rbm_marginal_closedform(*th))
             pick["ml"].append(s[1:])
 
             best = (-np.inf, None, None)
             for mm in CD_M:
-                snaps = rk.train_rbm_cd(tr, mm, epochs=CD_EP, rng=np.random.default_rng(r))
+                snaps = rk.train_rbm_cd(tr, mm, epochs=CD_EP, seed=r)
                 for ep, th in zip(CD_EP, snaps):
-                    best = max(best, (ll(rk.rbm_marginal(*th)), mm, ep), key=lambda z: z[0])
+                    best = max(best, (ll(ru.rbm_marginal_closedform(*th)), mm, ep), key=lambda z: z[0])
             t0 = time.perf_counter()
-            th = rk.train_rbm_cd(d, best[1], epochs=(best[2],), rng=np.random.default_rng(r))[0]
+            th = rk.train_rbm_cd(d, best[1], epochs=(best[2],), seed=r)[0]
             T["cd"][i, r] = time.perf_counter() - t0
-            KL["cd"][i, r] = ru.kl_divergence(Pstar, rk.rbm_marginal(*th))
+            KL["cd"][i, r] = ru.kl_divergence(Pstar, ru.rbm_marginal_closedform(*th))
             pick["cd"].append(best[1:])
 
             def warm(D):
                 m0 = rk.fit(D, a, C)
                 return (m0.W, m0.b, m0.eta)
-            s = max((ll(rk.rbm_marginal(*rk.train_rbm_ml(tr, 0, l2, init=warm(tr), maxiter=it))), l2, it)
+            s = max((ll(ru.rbm_marginal_closedform(*rk.train_rbm_ml(tr, 0, l2, init=warm(tr), maxiter=it))), l2, it)
                     for l2 in FT_L2 for it in FT_IT)
             t0 = time.perf_counter()
             th = rk.train_rbm_ml(d, 0, s[1], init=warm(d), maxiter=s[2])
             T["parzen_ml"][i, r] = time.perf_counter() - t0
-            KL["parzen_ml"][i, r] = ru.kl_divergence(Pstar, rk.rbm_marginal(*th))
+            KL["parzen_ml"][i, r] = ru.kl_divergence(Pstar, ru.rbm_marginal_closedform(*th))
             pick["parzen_ml"].append(s[1:])
         print(f"    N={N}: " + "  ".join(f"{k}={KL[k][i].mean():.3f}" for k in keys))
 
@@ -360,7 +360,7 @@ def completion_panel(model, test, side, name, alpha=None, ncol=12, nshow=9):
     on the first ``ncol`` test images and exports the first ``nshow`` of them
     for the inpainting figure (ink is drawn black)."""
     mask = np.ones(side * side, bool); mask[side * side // 2:] = False
-    comp, _ = model.complete(test[:ncol], mask, alpha=alpha)
+    comp = model.complete(test[:ncol], mask, alpha=alpha)
     true = 1.0 - test[:nshow]
     obs = true.copy(); obs[:, ~mask] = OCCLUDED
     export_panel(name, true.reshape(-1, side, side), obs.reshape(-1, side, side),
@@ -530,31 +530,9 @@ def exp_mnist(N=12000):
 
 
 # --------------------------------------------------------------------------- #
-def _build_pxpy_rbm(W, b, eta=None):
-    """Assemble the binary Parzen RBM (W:(n,k), b:(k,), optional visible biases
-    eta:(n,)) as a pairwise pxpy MRF: one edge clique per visible-hidden pair
-    and one singleton clique per bias."""
-    import pxpy
-    nat = pxpy.nat
-    n, k = W.shape
-    cliques, blocks = [], []
-    for v in range(n):                                   # bump edges
-        for h in range(k):
-            cliques.append([v, n + h]); blk = np.zeros(4); blk[3] = W[v, h]
-            blocks.append(blk)
-    for h in range(k):                                   # hidden biases
-        cliques.append([n + h]); blocks.append(np.array([0.0, b[h]]))
-    if eta is not None:                                  # visible biases (base)
-        for v in range(n):
-            cliques.append([v]); blocks.append(np.array([0.0, eta[v]]))
-    ns = np.full(n + k, 2, dtype=np.uint64)
-    mdl = nat.model(cliques, ns, inference="gibbs")
-    nat.weights(mdl)[:] = np.concatenate(blocks)
-    return mdl, n
-
-
-def _free_samples(mdl, n, count, method, **options):
-    """``count`` free samples of the visible units from ``pxpy.sample``.
+def _free_samples(rbm, count, method, **options):
+    """``count`` free samples of the visible units of the Parzen RBM ``rbm``
+    (its pxpy model) from ``pxpy.sample``.
 
     ``method="gibbs"``: every sample is an independent chain of
     ``num_repetitions`` sweeps from a uniformly random state.
@@ -562,18 +540,14 @@ def _free_samples(mdl, n, count, method, **options):
     ``engine_opt`` temperatures (single-site / clique-block kernel); the
     samples are final chain states, drawn in proportion to their importance
     weights."""
-    import pxpy
-    S = pxpy.sample(mdl, count, method=method, **options)
-    return np.asarray(S)[:, :n].astype(float)
+    S = pxpy.sample(rbm.model, count, method=method, **options)
+    return np.asarray(S)[:, :rbm.n].astype(float)
 
 
 def exp_prior():
     """Improving the prior (base measure): route FREE sampling through pxpy for
     a uniform vs. a Bernoulli base (both pure RBMs), showing the data-informed
     base turns uniform-noise samples into data-like ones."""
-    if not ru.HAVE_PXPY:
-        return None
-    import pxpy
     from sklearn.datasets import load_digits
     pxpy.nat.seed(0); rng = np.random.default_rng(SEED)
     X = binarize(load_digits().images, thresh=0.3)
@@ -585,9 +559,7 @@ def exp_prior():
     rows, grids = [], {}
     for base in bases:
         m = rk.fit(tr, alpha=2.0, C=12.0, base=base)
-        eta = m.eta if base == "bernoulli" else None
-        mdl, n = _build_pxpy_rbm(m.W, m.b, eta)
-        S = _free_samples(mdl, n, 64, "gibbs", num_repetitions=3000)
+        S = _free_samples(m, 64, "gibbs", num_repetitions=3000)
         rows.append((base, float(S.mean()), float(nn_hamming(S, tr).mean())))
         grids[base] = S
     fig, ax = plt.subplots(2, 8, figsize=(8 * 0.7, 2 * 0.85))
@@ -620,15 +592,11 @@ def exp_pxpy_samplers():
     AIS --- and show the mixing failure is sampler-independent: on the
     near-deterministic, background-dominated Parzen RBM every engine drifts
     toward uniform (bit-rate ~0.5) instead of the data (~0.40)."""
-    if not ru.HAVE_PXPY:
-        return None
-    import pxpy
     from sklearn.datasets import load_digits
     pxpy.nat.seed(0); rng = np.random.default_rng(SEED)
     X = binarize(load_digits().images, thresh=0.3)
     tr = X[rng.permutation(len(X))[:300]]          # 300 prototypes (tractable MRF)
     model = rk.fit(tr, alpha=0.5, C=8.0)
-    mdl, n = _build_pxpy_rbm(model.W, model.b)
     # Gibbs: 2000 sweeps per sample.  AIS: budget = chains, engine_opt =
     # temperatures.  The importance weights are heavy-tailed on this model, so
     # single-site AIS needs many chains and a long ladder before the resampled
@@ -639,7 +607,7 @@ def exp_pxpy_samplers():
                ("ais_block", dict(budget=200, engine_opt=50))]
     rows, distinct = [], {}
     for engine, options in configs:
-        vis = _free_samples(mdl, n, 64, engine, **options)
+        vis = _free_samples(model, 64, engine, **options)
         rows.append((engine, float(vis.mean()), float(nn_hamming(vis, tr).mean())))
         # AIS samples are importance-resampled chain states: rows can repeat
         distinct[engine] = int(len(np.unique(vis, axis=0)))
@@ -662,9 +630,6 @@ def exp_kary_verify():
     """Verify the arbitrary-cardinality construction: build a K-ary-visible /
     binary-hidden RBM as an MRF and check its exact visible marginal equals the
     closed-form K-ary matched-filter KDE (machine precision)."""
-    if not ru.HAVE_PXPY:
-        return None
-    import pxpy
     nat = pxpy.nat
     rng = np.random.default_rng(SEED)
     n, K, alpha, C = 2, 3, 4.0, 6.0
@@ -674,21 +639,9 @@ def exp_kary_verify():
     m = len(proto)
     Qcf, states = rk.kary_marginal_closedform(proto, counts, alpha, C, K, n)
 
-    # build the K-ary/binary RBM in pxpy
-    logp = np.log(counts / counts.sum())
-    cliques, blocks = [], []
-    for v in range(n):
-        for h in range(m):
-            cliques.append([v, n + h])
-            blk = np.zeros(K * 2)                       # index = x_v + K*y_h
-            for xv in range(K):
-                blk[xv + K * 1] = 0.0 if xv == proto[h, v] else -alpha
-            blocks.append(blk)
-    for h in range(m):
-        cliques.append([n + h]); blocks.append(np.array([0.0, C + logp[h]]))
-    nstates = np.array([K] * n + [2] * m, dtype=np.uint64)
-    model = nat.model(cliques, nstates, inference="exact")
-    nat.weights(model)[:] = np.concatenate(blocks)
+    # the K-ary/binary RBM in pxpy: closed-form weights, exact inference
+    model = pxpy.rbm(n, 0, m, nstates=K, inference="exact")
+    pxpy.rbm_closed_form(model, data, alpha=alpha, boost=C)
     lnZ = float(nat.infer(model, task="partition"))
 
     joint = np.array(list(itertools.product(*([range(K)] * n + [range(2)] * m))),
@@ -711,7 +664,7 @@ def _select_alpha_val(tr, mask, alphas, K, val_frac=0.1, seed=SEED):
     nv = max(1, int(val_frac * len(tr)))
     val, fit_ = tr[perm[:nv]], tr[perm[nv:]]
     p_fit, c_fit = rk.kary_fit(fit_)
-    errs = [float(np.abs(rk.kary_complete(p_fit, c_fit, val, mask, a, K, ordinal=False)[:, ~mask]
+    errs = [float(np.abs(rk.complete(p_fit, c_fit, val, mask, a, ordinal=False)[:, ~mask]
                          - val[:, ~mask]).mean()) for a in alphas]
     return alphas[int(np.argmin(errs))]
 
@@ -739,7 +692,7 @@ def exp_faces(K=8, alphas=(0.4, 0.7, 1.0, 1.5)):
     true_lv = te[:, ~mask]
     # bandwidth selection on a validation split of the training faces
     alpha = _select_alpha_val(tr, mask, alphas, K)
-    comp = rk.kary_complete(proto, counts, te, mask, alpha, K, ordinal=False)
+    comp = rk.complete(proto, counts, te, mask, alpha, ordinal=False)
     mae = float(np.abs(comp[:, ~mask] - true_lv).mean())
     # baseline: fill each hidden pixel with the per-pixel training mode
     from scipy import stats as sst
@@ -788,7 +741,7 @@ def _rgb_completion_panels(proto, counts, tr, te, mask, side, K, alpha, name,
     te_idx = np.linspace(0, len(te) - 1, n_each).astype(int)
     tr_idx = np.linspace(0, len(tr) - 1, n_each).astype(int)
     for split, X in (("test", te[te_idx]), ("train", tr[tr_idx])):
-        comp = rk.kary_complete(proto, counts, X, mask, alpha, K, ordinal=False)
+        comp = rk.complete(proto, counts, X, mask, alpha, ordinal=False)
         obs = (X.astype(float) + 0.5) / K; obs[:, ~mask] = OCCLUDED
         obs = obs.reshape(-1, 3, side, side).transpose(0, 2, 3, 1)
         export_panel(f"{name}_{split}", dec(X), obs, dec(comp))
@@ -815,13 +768,13 @@ def exp_cifar(K=8, alphas=(0.02, 0.05, 0.1, 0.2, 0.35, 0.5)):
     mask = m3.reshape(-1)
     true_lv = te[:, ~mask]
     alpha = _select_alpha_val(tr, mask, alphas, K)       # validation split of train
-    comp = rk.kary_complete(proto, counts, te, mask, alpha, K, ordinal=False)
+    comp = rk.complete(proto, counts, te, mask, alpha, ordinal=False)
     mae = float(np.abs(comp[:, ~mask] - true_lv).mean())
     from scipy import stats as sst
     mode = sst.mode(tr[:, ~mask], axis=0, keepdims=False).mode
     base_mae = float(np.abs(mode[None, :] - true_lv).mean())
-    tr_mae = float(np.abs(rk.kary_complete(proto, counts, tr[:len(te)], mask,
-                                           alpha, K, ordinal=False)[:, ~mask]
+    tr_mae = float(np.abs(rk.complete(proto, counts, tr[:len(te)], mask,
+                                      alpha, ordinal=False)[:, ~mask]
                           - tr[:len(te), ~mask]).mean())
     _rgb_completion_panels(proto, counts, tr, te, mask, side, K, alpha, "cifar")
     return {"K": K, "n_visible": 3 * side * side, "n_hidden": int(len(proto)),
@@ -878,7 +831,7 @@ def exp_coil(K=8, side=32, alphas=(0.05, 0.1, 0.2, 0.4)):
     mask = m3.reshape(-1)
     true_lv = te[:, ~mask]
     alpha = _select_alpha_val(tr, mask, alphas, K)       # validation split of train
-    comp = rk.kary_complete(proto, counts, te, mask, alpha, K, ordinal=False)
+    comp = rk.complete(proto, counts, te, mask, alpha, ordinal=False)
     mae = float(np.abs(comp[:, ~mask] - true_lv).mean())
     from scipy import stats as sst
     mode = sst.mode(tr[:, ~mask], axis=0, keepdims=False).mode
@@ -892,7 +845,6 @@ def exp_coil(K=8, side=32, alphas=(0.05, 0.1, 0.2, 0.4)):
 
 # --------------------------------------------------------------------------- #
 def main():
-    print(f"pxpy available: {ru.HAVE_PXPY}")
     res = {}
     print("[1/11] synthetic bias-variance ...")
     res["bias_variance"] = exp_bias_variance()

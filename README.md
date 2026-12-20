@@ -8,7 +8,8 @@ The camera-ready version of the paper is included as [`paper.pdf`](paper.pdf).
 
 It is Python (NumPy / SciPy / scikit-learn / Matplotlib) on top of
 [`pxpy`](https://pypi.org/project/pxpy/), our library for discrete Markov random
-fields, and needs no GPU; everything runs in about 15 minutes, except the
+fields, which contains the estimator itself (the closed-form RBM, its kernel
+read-out, exact inference and the samplers), and needs no GPU; everything runs in about 15 minutes, except the
 trained-RBM baselines of Table 3, which take about 20 minutes (hyperparameter
 grids for exact-gradient ML and CD-1 over 6 sample sizes x 20 draws).
 
@@ -16,8 +17,8 @@ grids for exact-gradient ML and CD-1 over 6 sample sizes x 20 draws).
 
 | File | Purpose |
 |------|---------|
-| `rbm_universal.py` | The explicit construction (Definition 1), closed-form marginal, gauge reduction, and the `pxpy` cross-check (`build_pxpy_model`, `rbm_marginal_pxpy`): the RBM built as a pairwise Markov random field, with exact log-partition and scores by enumeration, to *verify* that the construction is a bona-fide RBM. |
-| `rbm_kde.py` | The training-free Parzen-RBM estimator: `fit`, K-ary fit/complete, kernel (Nadaraya–Watson) readout, Gibbs sampling, CV selection. Also the conventionally trained baselines: exact-gradient maximum likelihood (`train_rbm_ml`, L-BFGS, small `n` only), CD-k (`train_rbm_cd`) and the exact marginal of an arbitrary RBM (`rbm_marginal`). |
+| `rbm_universal.py` | The explicit construction (Definition 1) through `pxpy.rbm_closed_form`, wrapped as an `RBM` object with two evaluators of its visible marginal: the closed-form free energy, and exact inference on the RBM as a pairwise Markov random field in `pxpy` (to *verify* that the construction is a bona-fide RBM). Divergences and target helpers. |
+| `rbm_kde.py` | The training-free Parzen-RBM estimator on `pxpy` (`fit`, K-ary prototypes, the kernel (Nadaraya–Watson) readout `complete`) and what belongs to the evaluation: pseudo-log-likelihood, CV selection, the count baselines, and the conventionally trained baselines, exact-gradient maximum likelihood (`train_rbm_ml`, L-BFGS, small `n` only) and CD-k (`train_rbm_cd`, through `pxpy.train_rbm_cd`). |
 | `experiments.py` | Construction experiments → `conv.pdf`, `two_scale.pdf`, `exact_check.tex`, `support_check.tex`. Also defines the figure style shared by both scripts. |
 | `experiments_kde.py` | Estimator experiments → bias–variance, digits, MNIST, faces, COIL-100, CIFAR-10, free-sampling diagnostics, the first-order gap (exact RBM vs. the Hamming KDE of Eq. 4), and the comparison with a tuned Hamming KDE and trained RBMs (exact ML, CD-1, Parzen-initialised ML). |
 
@@ -31,8 +32,8 @@ numpy, scipy, scikit-learn, matplotlib, pillow, pxpy >= 1.8.2
 
 `pxpy` is built from source on installation, so a C++ compiler with OpenMP
 (g++ or clang on Linux and macOS, MSVC on Windows) is required. Version 1.8.2
-or later is needed for sampling by annealed importance sampling
-(`pxpy.sample(..., method='ais')`).
+or later is needed: it has the generative RBM with its closed form, CD-k and
+sampling by annealed importance sampling.
 
 Optional: a LaTeX installation with the `newtx` fonts (e.g. TeX Live). If
 `latex` is on the path, figure labels are typeset by LaTeX in the paper's fonts
@@ -61,9 +62,9 @@ The reported fit times (last row of Table 3, MNIST construction time) are
 wall-clock measurements and vary between runs, by about one percent for the
 Table 3 means.
 
-Results are deterministic under fixed NumPy seeds, except the free-sampling
-diagnostics, whose `pxpy` samplers run one random stream per thread and so
-depend on the number of threads; the exact-inference checks agree with the
+Results are deterministic under fixed NumPy seeds and a fixed `pxpy` seed,
+except the Gibbs free-sampling diagnostics, whose sampler runs one random
+stream per thread and so depends on the number of threads; the exact-inference checks agree with the
 closed form to machine precision independent of platform.
 
 ## Running
@@ -106,23 +107,34 @@ Olivetti research benchmark.
 | Free-sampling / base-measure diagnostics (§ Limitations, Improving the prior) | `experiments_kde.py` | console + `kde_samplers.tex`, `kde_prior.*` |
 | K-ary construction check (§ The construction is exact) | `experiments_kde.py` | console (`max_abs_err`) |
 
-## The `pxpy` back-end
+## What comes from `pxpy`
 
-The experiments use three things of [`pxpy`](https://pypi.org/project/pxpy/)
-(`pip install pxpy`; native core `pxpy.nat`):
+[`pxpy`](https://pypi.org/project/pxpy/) (`pip install pxpy`; native core
+`pxpy.nat`) provides:
 
-- `nat.model(cliques, nstates, inference="exact")` with `nat.weights`: the RBM
-  as a pairwise MRF, one edge clique per visible-hidden pair and one singleton
-  clique per bias. A clique's weight block is stored first member fastest.
+- `pxpy.rbm(n, 0, m, nstates=K)`: a generative RBM as a pairwise Markov random
+  field, with `n` visible units of `K` states and `m` binary hidden units.
+- `pxpy.rbm_closed_form(model, data, alpha, boost, base)`: the closed-form
+  (Parzen) weights of Definition 1 and of the estimator, for binary and K-ary
+  visible units, with the uniform or the Bernoulli base;
+  `pxpy.rbm_parameters` returns them as `(W, b, eta)`.
 - `nat.infer(model, task="partition")` and `nat.score(model, states)`: the exact
-  log-partition and the log-potential `<w, phi(x)>`, for variables of any
-  cardinality (the K-ary check uses 3-state visible units).
+  log-partition and the log-potential `<w, phi(x)>` for the exactness checks.
+- `pxpy.rbm_complete(prototypes, mass, rows, alpha, readout)`: the kernel
+  (Nadaraya–Watson) readout that fills the hidden half of an image.
 - `pxpy.sample(model, count, method=...)`: free samples by Gibbs sampling
   (`"gibbs"`, `num_repetitions` sweeps per sample) and by annealed importance
   sampling with the single-site or the clique-block kernel (`"ais"`,
   `"ais_block"`: `budget` chains over `engine_opt` temperatures). AIS samples
   are final chain states drawn in proportion to their importance weights, so
   rows can repeat; `results_kde.json` records the number of distinct samples.
+- `pxpy.train_rbm_cd(model, data, k, epochs, batch, stepsize)`: the CD-k
+  baseline of Table 3.
+
+What stays in this repository is the evaluation: the pseudo-log-likelihood
+score, bandwidth selection, the Laplace / Bernoulli / Hamming-KDE baselines,
+the exact-gradient maximum-likelihood baseline, and the block Gibbs sampler
+that starts its chains at training images (digits and MNIST diagnostics).
 
 Figures are drawn at their printed size with 9.5pt labels, so the paper
 includes them unscaled; the generated PDFs contain no Type-3 fonts.

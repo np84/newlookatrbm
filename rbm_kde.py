@@ -36,6 +36,13 @@ Relation to maximum likelihood (see the paper):
 time and O(k * n) space, ``k`` = number of distinct points.  No gradients, no
 contrastive divergence, no partition function in the loop.
 
+The estimator is part of **pxpy**: ``pxpy.rbm_closed_form`` writes the weights
+(binary and K-ary visible units, uniform or Bernoulli base),
+``pxpy.rbm_complete`` is the kernel read-out and ``pxpy.train_rbm_cd`` the
+CD-k baseline.  This module adds what belongs to the paper's evaluation: the
+pseudo-log-likelihood score, bandwidth selection, the count baselines and the
+exact-gradient maximum-likelihood baseline.
+
 Author: Nico Piatkowski (Hybrid Intelligence, Fraunhofer IAIS).
 License: PolyForm Noncommercial 1.0.0.
 """
@@ -43,62 +50,34 @@ License: PolyForm Noncommercial 1.0.0.
 from __future__ import annotations
 
 import numpy as np
+import pxpy
 
-import rbm_universal as ru   # closed-form marginal, pxpy realisation, divergences
+import rbm_universal as ru   # RBM wrapper, closed-form marginal, divergences
 
 
 # --------------------------------------------------------------------------- #
-class ParzenRBM:
+class ParzenRBM(ru.RBM):
     """An RBM whose weights are fixed in closed form from data.
 
-    Attributes
+    Attributes (in addition to those of :class:`rbm_universal.RBM`)
     ----------
-    W : (n, k)   edge weights (one hidden unit per distinct prototype)
-    b : (k,)     hidden biases
-    eta : (n,)   visible biases (zero by default)
     prototypes : (k, n)   the distinct observed points (hidden-unit centres)
     counts : (k,)         their multiplicities in the data
     alpha, C : float      the two scales
+    base : str            'uniform' or 'bernoulli' (the visible biases)
     """
 
-    def __init__(self, W, b, eta, prototypes, counts, alpha, C):
-        self.W = W
-        self.b = b
-        self.eta = eta
+    def __init__(self, model, prototypes, counts, alpha, C, base):
+        super().__init__(model, prototypes.shape[1])
         self.prototypes = prototypes
         self.counts = counts
         self.alpha = float(alpha)
         self.C = float(C)
-
-    @property
-    def n(self):
-        return self.W.shape[0]
-
-    @property
-    def n_hidden(self):
-        return self.W.shape[1]
-
-    # ----- energies -------------------------------------------------------- #
-    def hidden_input(self, X):
-        """a_i(x) = b_i + sum_v W[v,i] x_v, for a batch X of shape (M, n)."""
-        X = np.atleast_2d(np.asarray(X, dtype=float))
-        return X @ self.W + self.b                      # (M, k)
-
-    def free_energy(self, X):
-        """F(x) = eta.x + sum_i softplus(a_i(x));  Q(x) is proportional to e^{F(x)}."""
-        X = np.atleast_2d(np.asarray(X, dtype=float))
-        A = X @ self.W + self.b
-        return X @ self.eta + np.logaddexp(0.0, A).sum(axis=1)   # (M,)
-
-    # ----- exact quantities (small n only) --------------------------------- #
-    def log_partition_exact(self):
-        F = self.free_energy(ru.all_states(self.n))
-        mx = F.max()
-        return float(np.log(np.exp(F - mx).sum()) + mx)
+        self.base = base
 
     def marginal_exact(self):
         """Full normalised visible marginal Q over all 2**n states (small n)."""
-        return ru.rbm_marginal_closedform(self.W, self.b, self.eta)
+        return self.marginal()
 
     # ----- pseudo-log-likelihood (tractable for any n) --------------------- #
     def pseudo_loglik(self, X, per_point=False):
@@ -136,28 +115,21 @@ class ParzenRBM:
         the unobserved ones gives a Nadaraya--Watson estimator: weight each
         prototype by ``p_hat_i * exp(-alpha * d_H(x_obs, proto_i,obs))`` and
         predict the unobserved bits by the weighted prototype average
-        (thresholded at 1/2).  This is the model's content-addressable /
-        inpainting behaviour and, unlike free Gibbs sampling, it is robust in
-        high dimension because the observed pixels anchor the recall.
+        (thresholded at 1/2); see ``pxpy.rbm_complete``.  This is the model's
+        content-addressable / inpainting behaviour and, unlike free Gibbs
+        sampling, it is robust in high dimension because the observed pixels
+        anchor the recall.
         """
-        X = np.atleast_2d(np.asarray(X, dtype=float))
-        a = self.alpha if alpha is None else alpha
-        obs = np.asarray(observed_mask, bool)
-        P = self.prototypes
-        logp = np.log(self.counts / self.counts.sum())
-        dobs = (X[:, obs][:, None, :] != P[None, :, obs]).sum(axis=2)   # (M, k)
-        logw = logp[None, :] - a * dobs
-        logw -= logw.max(axis=1, keepdims=True)
-        w = np.exp(logw); w /= w.sum(axis=1, keepdims=True)
-        pred = w @ P                                                    # (M, n) soft
-        out = X.copy()
-        out[:, ~obs] = (pred[:, ~obs] > 0.5).astype(float)
-        return out, pred
+        return complete(self.prototypes, self.counts, X, observed_mask,
+                        self.alpha if alpha is None else alpha).astype(float)
 
     # ----- sampling -------------------------------------------------------- #
     def gibbs_sample(self, n_samples, burn=200, thin=1, n_chains=None, rng=None,
                      init=None):
-        """Block Gibbs sampling of the visible layer.  Returns (n_samples, n)."""
+        """Block Gibbs sampling of the visible layer.  Returns (n_samples, n).
+
+        Unlike ``pxpy.sample``, the chains can start at rows of ``init`` (the
+        training data), which the digit diagnostics use."""
         rng = np.random.default_rng() if rng is None else rng
         n, k = self.W.shape
         n_chains = n_samples if n_chains is None else n_chains
@@ -201,34 +173,38 @@ class ParzenRBM:
 # no visible-visible edges).  The per-unit bias absorbs log(base) at its
 # prototype so the target distribution is unchanged.
 # --------------------------------------------------------------------------- #
-def fit(data, alpha, C, dedup=True, base="uniform"):
+def fit(data, alpha, C, base="uniform"):
     """Build a :class:`ParzenRBM` from binary ``data`` of shape (N, n).
 
-    O(N * n): deduplicate, count, write closed-form weights.  No iteration.
-    ``base`` selects the prior over configurations: ``'uniform'`` (eta=0) or
-    ``'bernoulli'`` (eta = per-pixel log-odds).  Both are pure RBMs.
+    O(N * n): deduplicate, count, write closed-form weights
+    (``pxpy.rbm_closed_form``).  No iteration.  ``base`` selects the prior over
+    configurations: ``'uniform'`` (eta=0) or ``'bernoulli'`` (eta = per-pixel
+    log-odds).  Both are pure RBMs.
     """
-    data = np.asarray(data, dtype=float)
+    data = np.asarray(data)
     if data.ndim != 2:
         raise ValueError("data must be (N, n)")
-    N, n = data.shape
-    if dedup:
-        proto, counts = np.unique(data, axis=0, return_counts=True)
-    else:
-        proto, counts = data, np.ones(N)
-    phat = counts / counts.sum()
-    W = (alpha * (2.0 * proto - 1.0)).T                 # (n, k)
-    b = C + np.log(phat) - alpha * proto.sum(axis=1)    # (k,) matched-filter bias
-    eta = np.zeros(n)
-    if base == "bernoulli":
-        p = np.clip(data.mean(0), 1e-3, 1 - 1e-3)
-        eta = np.log(p / (1 - p))
-        b = b - proto @ eta                             # absorb log(base) at prototypes
-    elif base != "uniform":
-        raise ValueError(f"unknown base {base!r}")
-    m = ParzenRBM(W, b, eta, prototypes=proto, counts=counts, alpha=alpha, C=C)
-    m.base = base
-    return m
+    proto, counts = np.unique(data.astype(np.uint16), axis=0, return_counts=True)
+    model = pxpy.rbm(data.shape[1], 0, len(proto))
+    pxpy.rbm_closed_form(model, data if base == "bernoulli" else None, alpha=alpha,
+                         boost=C, base=base, prototypes=proto, mass=counts / counts.sum())
+    return ParzenRBM(model, proto.astype(float), counts, alpha, C, base)
+
+
+def complete(prototypes, counts, X, observed_mask, alpha, ordinal=True):
+    """Inpaint the unobserved coordinates of the rows ``X`` (binary or K-ary) by
+    the kernel-regression (Nadaraya--Watson) readout ``pxpy.rbm_complete``.
+
+    Each prototype is weighted by ``p_hat_i * exp(-alpha * d_obs(x, proto_i))``.
+    For *ordinal* alphabets (bits, quantised intensity levels) a coordinate is
+    the weighted conditional expectation ``E[x_c | x_obs]`` rounded to the
+    nearest level; for a purely *categorical* alphabet (``ordinal=False``) it
+    is the weighted majority vote.
+    """
+    X = np.atleast_2d(np.asarray(X)).astype(np.uint16)
+    X[:, ~np.asarray(observed_mask, bool)] = pxpy.missing
+    return pxpy.rbm_complete(prototypes, np.asarray(counts) / np.sum(counts), X, alpha=alpha,
+                             readout="mean" if ordinal else "vote").astype(int)
 
 
 def cv_select(data, grid_alpha, grid_C, val_frac=0.2, rng=None, metric="pll"):
@@ -298,13 +274,6 @@ def _sigmoid(z):
     return 0.5 * (1.0 + np.tanh(0.5 * z))
 
 
-def rbm_marginal(W, c, eta):
-    """Exact visible marginal over all 2**n states of an RBM (W: n x m)."""
-    X = ru.all_states(W.shape[0])
-    F = X @ eta + np.logaddexp(0.0, X @ W + c).sum(axis=1)
-    return np.exp(F - np.logaddexp.reduce(F))
-
-
 def train_rbm_ml(data, m, l2=0.0, init=None, maxiter=1000, rng=None):
     """Exact maximum-likelihood RBM with ``m`` hidden units (small n only).
 
@@ -350,31 +319,21 @@ def train_rbm_ml(data, m, l2=0.0, init=None, maxiter=1000, rng=None):
 
 
 def train_rbm_cd(data, m, lr=0.05, epochs=(25, 50, 100, 200, 400), k=1,
-                 batch=10, rng=None):
-    """CD-k training (Hinton 2002): minibatch SGD, W ~ N(0, 0.01^2), c = 0,
-    eta = data log-odds.  Returns a list of (W, c, eta) snapshots, one per
-    entry of ``epochs`` (so early stopping can be selected on held-out data)."""
-    rng = np.random.default_rng(0) if rng is None else rng
-    D = np.asarray(data, float)
-    N, n = D.shape
-    p = np.clip(D.mean(0), 1e-3, 1 - 1e-3)
-    W, c, eta = rng.normal(0, 0.01, (n, m)), np.zeros(m), np.log(p / (1 - p))
-    snaps, want = [], sorted(epochs)
-    for ep in range(1, want[-1] + 1):
-        order = rng.permutation(N)
-        for s in range(0, N, batch):
-            v0 = D[order[s:s + batch]]
-            h0 = _sigmoid(v0 @ W + c)
-            v, h = v0, h0
-            for _ in range(k):
-                hs = (rng.random(h.shape) < h).astype(float)
-                v = (rng.random(v0.shape) < _sigmoid(hs @ W.T + eta)).astype(float)
-                h = _sigmoid(v @ W + c)
-            W += lr * (v0.T @ h0 - v.T @ h) / len(v0)
-            c += lr * (h0 - h).mean(0)
-            eta += lr * (v0 - v).mean(0)
-        if ep in want:
-            snaps.append((W.copy(), c.copy(), eta.copy()))
+                 batch=10, seed=0):
+    """CD-k training (Hinton 2002) with ``pxpy.train_rbm_cd``: minibatch SGD,
+    W ~ N(0, 0.01^2), c = 0, eta = data log-odds.  Returns a list of
+    (W, c, eta) snapshots, one per entry of ``epochs`` (so early stopping can
+    be selected on held-out data)."""
+    data = np.asarray(data)
+    n = data.shape[1]
+    model = pxpy.rbm(n, 0, m)
+    pxpy.nat.seed(seed)
+    snaps, done = [], 0
+    for ep in sorted(epochs):
+        pxpy.train_rbm_cd(model, data, k=k, epochs=ep - done, batch=batch,
+                          stepsize=lr, init=(done == 0), seed=seed)
+        done = ep
+        snaps.append(pxpy.rbm_parameters(model, n))
     return snaps
 
 
@@ -386,7 +345,9 @@ def train_rbm_cd(data, m, lr=0.05, epochs=(25, 50, 100, 200, 400), k=1,
 # 0 on a match and -alpha on a mismatch, so
 #     a_i(x) = C + log p_hat_i - alpha * d(x, x^(i)),
 # with d the overlap (0-1) distance d(x,x') = #{v : x_v != x'_v}.  The kernel
-# becomes exp(-alpha d) on the product alphabet.  Theorem 1's proof is unchanged
+# becomes exp(-alpha d) on the product alphabet.  In pxpy: a generative RBM
+# with ``nstates=K`` and ``pxpy.rbm_closed_form``; the readout is
+# :func:`complete`.  Theorem 1's proof is unchanged
 # (exactly one prototype has d=0 at each point).  The binary bit-flip
 # constructions of Le Roux-Bengio / Montufar-Ay have no direct K-ary analogue.
 # --------------------------------------------------------------------------- #
@@ -394,41 +355,6 @@ def kary_fit(data):
     """Distinct K-ary prototypes and their counts (the histogram pass)."""
     proto, counts = np.unique(np.asarray(data, dtype=int), axis=0, return_counts=True)
     return proto, counts
-
-
-def kary_kernel_weights(prototypes, counts, X, observed_mask, alpha):
-    """Softmax kernel weights p_hat_i * exp(-alpha * d_obs(x, proto_i)) over i."""
-    obs = np.asarray(observed_mask, bool)
-    logp = np.log(counts / counts.sum())
-    d = (X[:, obs][:, None, :] != prototypes[None, :, obs]).sum(axis=2)   # (M, k)
-    logw = logp[None, :] - alpha * d
-    logw -= logw.max(axis=1, keepdims=True)
-    w = np.exp(logw); w /= w.sum(axis=1, keepdims=True)
-    return w
-
-
-def kary_complete(prototypes, counts, X, observed_mask, alpha, K, ordinal=True):
-    """Inpaint unobserved K-ary coordinates by the kernel-regression readout.
-
-    The Nadaraya--Watson readout of the Parzen RBM, generalised to a K-ary
-    alphabet.  For *ordinal* alphabets (e.g. quantised intensity levels) the
-    coordinate is the kernel-weighted conditional expectation
-    ``E[x_c | x_obs] = sum_i w_i (proto_i)_c`` rounded to the nearest level --
-    the correct regression readout when levels carry an order.  For a purely
-    *categorical* alphabet (``ordinal=False``) it falls back to the
-    kernel-weighted majority vote.
-    """
-    X = np.atleast_2d(np.asarray(X, dtype=int))
-    obs = np.asarray(observed_mask, bool)
-    w = kary_kernel_weights(prototypes, counts, X, observed_mask, alpha)   # (M, k)
-    out = X.copy()
-    for c in np.where(~obs)[0]:
-        if ordinal:
-            out[:, c] = np.rint(w @ prototypes[:, c]).astype(int)   # E[x_c | x_obs]
-        else:
-            onehot = (prototypes[:, c][None, :] == np.arange(K)[:, None]).astype(float)
-            out[:, c] = (w @ onehot.T).argmax(axis=1)    # (M, K) -> argmax value
-    return np.clip(out, 0, K - 1)
 
 
 def kary_marginal_closedform(prototypes, counts, alpha, C, K, n):

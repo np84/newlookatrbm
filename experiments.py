@@ -15,7 +15,7 @@ Produces, in ``results/``:
   * ``conv_table.tex`` -- table of KL/TV vs C
   * ``results.json``   -- all numbers, for the record
 
-Requires ``pxpy`` (``pip install pxpy``) for the exact-inference checks.
+Requires ``pxpy`` (``pip install pxpy``): the construction and the exact-inference checks.
 
 Run:  python3 experiments.py
 """
@@ -105,8 +105,7 @@ def exp_convergence():
         P = ru.smooth(ru.random_pmf(n, rng), eps=1e-3)
         kls, tvs = [], []
         for C in Cs:
-            W, b, eta = ru.build_construction(P, alpha=alpha_of(C), C=C)
-            Q = ru.rbm_marginal_closedform(W, b, eta)
+            Q = ru.build_construction(P, alpha=alpha_of(C), C=C).marginal()
             kls.append(ru.kl_divergence(P, Q))
             tvs.append(ru.total_variation(P, Q))
         out[n] = {"C": Cs.tolist(), "alpha": [alpha_of(C) for C in Cs],
@@ -156,12 +155,10 @@ def exp_two_scale():
     tv_C0, tv_joint = [], []
     for a in alphas:
         # no boost
-        W, b, eta = ru.build_construction(P, alpha=a, C=0.0)
-        tv_C0.append(ru.total_variation(P, ru.rbm_marginal_closedform(W, b, eta)))
+        tv_C0.append(ru.total_variation(P, ru.build_construction(P, alpha=a, C=0.0).marginal()))
         # joint boost: C grows with alpha (gap = alpha/2 also diverges)
         C = a / 2.0
-        W, b, eta = ru.build_construction(P, alpha=a, C=C)
-        tv_joint.append(ru.total_variation(P, ru.rbm_marginal_closedform(W, b, eta)))
+        tv_joint.append(ru.total_variation(P, ru.build_construction(P, alpha=a, C=C).marginal()))
 
     # analytic floor for C=0, alpha->inf : Q(x) = (1+P(x))/(2^n+1)
     Q_floor = (1.0 + P) / (m + 1.0)
@@ -192,11 +189,9 @@ def exp_fit():
     # bimodal: mass on 000 and 111 plus a ramp -- nothing special, just structured
     raw = np.array([8., 1., 1., 2., 1., 2., 2., 7.])
     P = raw / raw.sum()
-    W, b, eta = ru.build_construction(P, alpha=24.0, C=12.0)
-    Q = ru.rbm_marginal_closedform(W, b, eta)
-    Qp = None
-    if ru.HAVE_PXPY and n + 2 ** n <= 21:
-        Qp, _ = ru.rbm_marginal_pxpy(W, b, eta)
+    rbm = ru.build_construction(P, alpha=24.0, C=12.0)
+    Q = rbm.marginal()
+    Qp, _ = rbm.marginal_pxpy()
 
     labels = [format(k, f"0{n}b")[::-1] for k in range(2 ** n)]  # LSB-first label
     x = np.arange(2 ** n)
@@ -210,7 +205,7 @@ def exp_fit():
     fig.savefig(os.path.join(RESULTS, "fit.pdf"))
     plt.close(fig)
     return {"P": P.tolist(), "Q": Q.tolist(),
-            "Q_pxpy": (Qp.tolist() if Qp is not None else None),
+            "Q_pxpy": Qp.tolist(),
             "TV": ru.total_variation(P, Q)}
 
 
@@ -220,14 +215,14 @@ def exp_pxpy_check():
     rng = np.random.default_rng(SEED + 2)
     rows = []
     for n in range(1, 5):
-        if not ru.HAVE_PXPY or n + 2 ** n > 21:
+        if n + 2 ** n > 21:
             continue
         P = ru.smooth(ru.random_pmf(n, rng), eps=1e-2)
-        W, b, eta = ru.build_construction(P, alpha=40.0, C=10.0)
-        Qc = ru.rbm_marginal_closedform(W, b, eta)
-        Qp, lnZ = ru.rbm_marginal_pxpy(W, b, eta)
+        rbm = ru.build_construction(P, alpha=40.0, C=10.0)
+        Qc = rbm.marginal()
+        Qp, lnZ = rbm.marginal_pxpy()
         # independent closed-form lnZ for comparison
-        A = ru.all_states(n) @ W + b
+        A = ru.all_states(n) @ rbm.W + rbm.b
         logF = np.logaddexp(0.0, A).sum(axis=1)
         lnZc = float(np.log(np.exp(logF - logF.max()).sum()) + logF.max())
         rows.append({"n": n, "m": 2 ** n,
@@ -272,9 +267,9 @@ def exp_support_check():
         P[supp] = Pvals
         states = ru.all_states(n)[supp]
 
-        W, b, eta = ru.build_construction_support(states, Pvals, alpha, C)
-        Qc = ru.rbm_marginal_closedform(W, b, eta)
-        Qp, _ = ru.rbm_marginal_pxpy(W, b, eta)
+        rbm = ru.build_construction_support(states, Pvals, alpha, C)
+        Qc = rbm.marginal()
+        Qp, _ = rbm.marginal_pxpy()
 
         Pmin = float(Pvals.min())
         eps = np.exp(-C) / Pmin + np.exp(C - alpha)
@@ -299,7 +294,6 @@ def exp_support_check():
 
 # --------------------------------------------------------------------------- #
 def main():
-    print(f"pxpy available: {ru.HAVE_PXPY}")
     results = {}
     print("[1/5] convergence ..."); results["convergence"] = exp_convergence()
     print("[2/5] two-scale ...");    results["two_scale"]   = exp_two_scale()
